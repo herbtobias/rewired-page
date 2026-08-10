@@ -1,0 +1,37 @@
+# ============================================================
+#  Rewired – Sektion Eins: Lernkurs
+#  Passwortschutz (HTTP Basic Auth) für Apache-Server
+#
+#  HINWEIS: Apache liest .htaccess nur, wenn für das Verzeichnis
+#  "AllowOverride All" gesetzt ist. Auf GitHub Pages, Netlify,
+#  Vercel und anderen statischen Hostern wird diese Datei
+#  ignoriert – dort braucht es den jeweils eigenen Schutzmechanismus.
+#
+#  Benutzername: rewired
+#  Passwort:     siehe .htpasswd (bcrypt-Hash)
+# ============================================================
+
+AuthType Basic
+AuthName "Rewired – Sektion Eins"
+
+# Pfad ggf. an den Server anpassen: AuthUserFile erwartet einen
+# ABSOLUTEN Pfad zur .htpasswd-Datei, z. B.
+#   /var/www/rewired-page/.htpasswd
+#   /home/USER/public_html/rewired-page/.htpasswd
+AuthUserFile /var/www/rewired-page/.htpasswd
+
+Require valid-user
+
+# --- Die Passwortdatei selbst nie ausliefern ---------------
+<Files ".htpasswd">
+  Require all denied
+</Files>
+<Files ".htaccess">
+  Require all denied
+</Files>
+
+# --- index.html als Startseite -----------------------------
+DirectoryIndex index.html
+
+# --- Korrekte Zeichenkodierung -----------------------------
+AddDefaultCharset UTF-8

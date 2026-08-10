@@ -1,0 +1,8 @@
+.DS_Store
+
+# Klartextquelle der Lernseite – bleibt bewusst lokal,
+# damit die Inhalte nicht unverschlüsselt im Repo landen.
+src/
+
+# Passwortdatei für die Apache-Variante (.htaccess)
+.htpasswd
