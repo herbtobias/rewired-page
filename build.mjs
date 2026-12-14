@@ -2,9 +2,15 @@
 /* ============================================================
    Build: verschlüsselte Fassung der Lernseite erzeugen
    ------------------------------------------------------------
-   Bündelt src/index.html samt CSS und JS zu EINEM Dokument,
-   verschlüsselt es mit AES-256-GCM (Schlüssel via PBKDF2-SHA256)
-   und schreibt daraus die öffentliche index.html im Projekt-Root.
+   Bündelt jede Seite unter src/*.html samt CSS und JS zu EINEM
+   Dokument, verschlüsselt sie mit AES-256-GCM (Schlüssel via
+   PBKDF2-SHA256) und schreibt die öffentliche Fassung mit gleichem
+   Dateinamen in den Projekt-Root.
+
+   Alle Seiten eines Builds teilen sich ein Salt. Der abgeleitete
+   Schlüssel wird nach dem Login in der Browsersitzung gehalten,
+   damit beim Wechsel zwischen den Sektionen kein erneutes Passwort
+   nötig ist.
 
    Ohne das richtige Passwort enthält die Ausgabedatei nur
    Chiffretext – weder Kapiteltexte noch Quizantworten sind
@@ -16,7 +22,7 @@
      PAGE_PASSWORD='geheim' node build.mjs
    ============================================================ */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, readdir } from "node:fs/promises";
 import { pbkdf2Sync, randomBytes, createCipheriv } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -26,12 +32,12 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 const SRC = join(ROOT, "src");
 
 const ITERATIONS = 310000;          // PBKDF2-Runden – bremst Offline-Angriffe
-const TITLE = "Rewired – Sektion Eins";
+const TITLE = "Rewired – Lernkurs";
 
 /* ---------- 1. Quelle bündeln ---------- */
 
-async function bundle() {
-  let html = await readFile(join(SRC, "index.html"), "utf8");
+async function bundle(file) {
+  let html = await readFile(join(SRC, file), "utf8");
 
   // <link rel="stylesheet" href="assets/…"> → <style>…</style>
   const cssRefs = [...html.matchAll(/<link[^>]+href="(assets\/[^"]+\.css)"[^>]*>/g)];
@@ -49,40 +55,32 @@ async function bundle() {
 
   const leftovers = html.match(/(?:href|src)="assets\/[^"]+"/g);
   if (leftovers) {
-    console.warn("⚠️  Nicht eingebettete Verweise gefunden:", leftovers.join(", "));
+    console.warn("⚠️  " + file + ": nicht eingebettete Verweise:", leftovers.join(", "));
   }
   return html;
 }
 
 /* ---------- 2. Verschlüsseln ---------- */
 
-function encrypt(plaintext, password) {
-  const salt = randomBytes(16);
+function encrypt(plaintext, key) {
   const iv = randomBytes(12);
-  const key = pbkdf2Sync(password, salt, ITERATIONS, 32, "sha256");
-
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   // WebCrypto erwartet das Auth-Tag am Ende des Chiffretexts
   const data = Buffer.concat([body, cipher.getAuthTag()]);
-
-  return {
-    salt: salt.toString("base64"),
-    iv: iv.toString("base64"),
-    data: data.toString("base64")
-  };
+  return { iv: iv.toString("base64"), data: data.toString("base64") };
 }
 
 /* ---------- 3. Login-Seite erzeugen ---------- */
 
-function page({ salt, iv, data }) {
+function page({ salt, iv, data }, title) {
   return `<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>${TITLE}</title>
+<title>${title}</title>
 <style>
   :root{--bg:#f6f7f9;--card:#fff;--text:#14181f;--soft:#4a5462;--mute:#737f8f;
         --line:#dfe3ea;--accent:#1f3a93;--red:#b0202f;--redbg:#fdecee}
@@ -121,8 +119,8 @@ function page({ salt, iv, data }) {
 </head>
 <body>
 <main class="card">
-  <div class="eyebrow">Sektion Eins</div>
-  <h1>Die Transformations-Roadmap</h1>
+  <div class="eyebrow">Lernkurs</div>
+  <h1>Rewired</h1>
   <p class="sub">Dieser Lernkurs ist passwortgeschützt.</p>
 
   <form id="f" autocomplete="on">
@@ -140,7 +138,7 @@ function page({ salt, iv, data }) {
 (function () {
   "use strict";
   var SALT = "${salt}", IV = "${iv}", DATA = "${data}", ITER = ${ITERATIONS};
-  var STORE = "rewired-s1-key";
+  var STORE = "rewired-key";
 
   var form = document.getElementById("f");
   var input = document.getElementById("pw");
@@ -162,16 +160,46 @@ function page({ salt, iv, data }) {
     input.select();
   }
 
-  function decrypt(password) {
-    var enc = new TextEncoder();
+  function toB64(buf) {
+    var bytes = new Uint8Array(buf), bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  /* Gespeicherter Schlüssel: "salt:keyBase64" – gilt nur für diesen Build */
+  function savedKey() {
+    var v = null;
+    try { v = sessionStorage.getItem(STORE) || localStorage.getItem(STORE); } catch (e) {}
+    if (!v || v.indexOf(SALT + ":") !== 0) return null;
+    return v.slice(SALT.length + 1);
+  }
+
+  function storeKey(raw, persist) {
+    var v = SALT + ":" + raw;
+    try {
+      sessionStorage.setItem(STORE, v);
+      if (persist) localStorage.setItem(STORE, v);
+    } catch (e) {}
+  }
+
+  function forgetKey() {
+    try { sessionStorage.removeItem(STORE); localStorage.removeItem(STORE); } catch (e) {}
+  }
+
+  function deriveRaw(password) {
     return crypto.subtle
-      .importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"])
+      .importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"])
       .then(function (base) {
-        return crypto.subtle.deriveKey(
-          { name: "PBKDF2", salt: b64(SALT), iterations: ITER, hash: "SHA-256" },
-          base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
+        return crypto.subtle.deriveBits(
+          { name: "PBKDF2", salt: b64(SALT), iterations: ITER, hash: "SHA-256" }, base, 256
         );
       })
+      .then(toB64);
+  }
+
+  function decryptWith(raw) {
+    return crypto.subtle
+      .importKey("raw", b64(raw), { name: "AES-GCM" }, false, ["decrypt"])
       .then(function (key) {
         return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(IV) }, key, b64(DATA));
       })
@@ -179,9 +207,15 @@ function page({ salt, iv, data }) {
   }
 
   function render(html) {
-    document.open();
-    document.write(html);
-    document.close();
+    // Erst ersetzen, wenn das Login-Dokument fertig geladen ist –
+    // sonst würde document.write in den laufenden Parser schreiben.
+    function go() {
+      document.open();
+      document.write(html);
+      document.close();
+    }
+    if (document.readyState === "complete") go();
+    else window.addEventListener("load", go);
   }
 
   function unlock(password, persist) {
@@ -189,11 +223,14 @@ function page({ salt, iv, data }) {
     button.textContent = "Entschlüssele …";
     err.classList.remove("show");
 
-    decrypt(password).then(function (html) {
-      if (persist) { try { sessionStorage.setItem(STORE, password); } catch (e) {} }
+    var raw;
+    deriveRaw(password).then(function (r) {
+      raw = r;
+      return decryptWith(raw);
+    }).then(function (html) {
+      storeKey(raw, persist);
       render(html);
     }).catch(function () {
-      try { sessionStorage.removeItem(STORE); } catch (e) {}
       fail("Falsches Passwort.");
     });
   }
@@ -209,11 +246,15 @@ function page({ salt, iv, data }) {
     unlock(input.value, remember.checked);
   });
 
-  // Innerhalb der Sitzung gemerktes Passwort direkt anwenden
-  try {
-    var saved = sessionStorage.getItem(STORE);
-    if (saved) unlock(saved, true);
-  } catch (e) {}
+  // Bereits entsperrt (Sitzung oder „merken“): direkt anzeigen
+  var known = savedKey();
+  if (known) {
+    document.body.style.visibility = "hidden";
+    decryptWith(known).then(render).catch(function () {
+      forgetKey();
+      document.body.style.visibility = "";
+    });
+  }
 })();
 </script>
 </body>
@@ -237,13 +278,17 @@ if (!password) {
   process.exit(1);
 }
 
-const plaintext = await bundle();
-const payload = encrypt(plaintext, password);
-const out = page(payload);
-await writeFile(join(ROOT, "index.html"), out, "utf8");
+const files = (await readdir(SRC)).filter(function (f) { return f.endsWith(".html"); }).sort();
+const salt = randomBytes(16);
+const key = pbkdf2Sync(password, salt, ITERATIONS, 32, "sha256");
+const kb = function (n) { return (n / 1024).toFixed(1).padStart(6) + " kB"; };
 
-const kb = function (n) { return (n / 1024).toFixed(1) + " kB"; };
-console.log("✅ index.html geschrieben");
-console.log("   Klartext:      " + kb(Buffer.byteLength(plaintext)));
-console.log("   verschlüsselt: " + kb(Buffer.byteLength(out)));
-console.log("   PBKDF2-Runden: " + ITERATIONS.toLocaleString("de-DE"));
+for (const file of files) {
+  const plaintext = await bundle(file);
+  const enc = encrypt(plaintext, key);
+  const title = (plaintext.match(/<title>([^<]*)<\/title>/) || [, TITLE])[1].split("|")[0].trim();
+  const out = page({ salt: salt.toString("base64"), iv: enc.iv, data: enc.data }, title);
+  await writeFile(join(ROOT, file), out, "utf8");
+  console.log("✅ " + file.padEnd(16) + kb(Buffer.byteLength(plaintext)) + " → " + kb(Buffer.byteLength(out)));
+}
+console.log("   PBKDF2-Runden: " + ITERATIONS.toLocaleString("de-DE") + " · " + files.length + " Seiten");

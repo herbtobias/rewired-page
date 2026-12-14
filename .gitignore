@@ -6,3 +6,6 @@ src/
 
 # Passwortdatei für die Apache-Variante (.htaccess)
 .htpasswd
+
+# Lokale Vorschau-Konfiguration
+.claude/
